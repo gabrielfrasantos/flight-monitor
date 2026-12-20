@@ -1,17 +1,21 @@
-# Flight Monitor — AMS ⇄ GRU, KLM direct
+# Flight Monitor — AMS ⇄ GRU
 
 [![CI](https://github.com/gabrielfrasantos/flight-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/gabrielfrasantos/flight-monitor/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/gabrielfrasantos/flight-monitor/actions/workflows/codeql.yml/badge.svg)](https://github.com/gabrielfrasantos/flight-monitor/actions/workflows/codeql.yml)
 
-Sweeps every outbound date **01-12-2026 → 28-01-2027** (step 1 day), each with a
-**15-night** return, **direct KLM only**, prices in **EUR and BRL**. Picks the
-lowest, classifies it with a **traffic light**, and **emails** the report.
+Sweeps every outbound date **01-01-2027 → 31-10-2027** (step 1 day; dates
+already past are skipped), each with a **15-night** return, **any airline, up
+to 1 stop**, for your **passengers and cabin**, prices in **EUR and BRL**. Picks
+the lowest, classifies it with a **traffic light**, flags it **`[TARGET]`** at or
+below your target price, and **emails** the report with the airline(s), stops,
+stopover airports and **Google Flights + Skyscanner links** for the cheapest
+dates.
 Runs **twice a day**: from the installed Windows app in the tray, or from
 Windows Task Scheduler with the scripts.
 
-Origin, destination, airline(s), stopovers, dates and the **price engine** are
-all **configurable**, from the command line ([Parameters](#parameters)) or a
-window ([GUI](#gui)). AMS⇄GRU/KLM/direct is just the scheduled default.
+Origin, destination, airline(s), stopovers, dates, passengers, cabin, target
+and the **price engine** are all **configurable**, from the command line ([Parameters](#parameters)) or a
+window ([GUI](#gui)). AMS⇄GRU is just the default.
 
 ## Install on Windows
 
@@ -68,7 +72,14 @@ Pick with `--engine` (or in the GUI). Free first:
   in the GUI. To stay inside a free tier, raise `--step-days` and/or use one
   currency: e.g. `--step-days 3 --currencies EUR` is ~20 requests.
 - Not offered: **Amadeus** (self-service API shut down July 2026),
-  **Kiwi Tequila** (invite only), **Skyscanner** (partners only).
+  **Kiwi Tequila** (invite only), **Skyscanner** (API for partners only, and it
+  blocks scrapers). Every report links each top date to its Skyscanner search
+  instead, and Skyscanner's own price alerts can watch the route.
+- `travelpayouts` caches one-adult economy fares only, and `ignav` prices adults
+  only: for other parties `auto` skips them, and choosing them directly reports
+  why.
+- Also worth turning on once, in a browser: **Track prices → Any dates** on a
+  Google Flights search for the route. Google then emails its own price alerts.
 - `python flight_monitor.py --list-engines` prints the list.
 
 ## GUI
@@ -101,6 +112,20 @@ highlighted), with the traffic light and a live log. **Stop** cancels.
 - The app keeps a tray icon (click: show/hide; menu: run now, check for
   updates, open data folder, quit). Only one copy runs at a time; launching it
   again shows the open window.
+
+## Passengers, cabin and target
+
+- `--adults`, `--children 6,9` (ages 2–11), `--infants-in-seat`, `--infants-on-lap`
+  (one per adult), `--cabin economy|premium-economy|business|first`. Up to 9
+  passengers. In the GUI: the **Passengers** row.
+- Prices are **round-trip totals for everyone**, so set `--low-eur`,
+  `--high-eur` and `--target-eur` for the whole party.
+- `--target-eur N` (GUI: **Target ≤**): when the cheapest EUR total is at or below
+  it, the subject starts with **`[TARGET]`** and the body says how far off it is
+  otherwise. With email policy "low", a target hit also sends.
+- When you change the route or the party, move the old `price_history.csv`,
+  `run_summary.csv` and `best_prices.json` aside: the median baseline would
+  otherwise mix different trips.
 
 ## Traffic light
 
@@ -141,7 +166,7 @@ For Gmail you need an App Password, not your normal password:
 
 Test email works:
 ```powershell
-python flight_monitor.py --start 2026-12-01 --end 2026-12-02
+python flight_monitor.py --start 2027-03-01 --end 2027-03-02
 ```
 You should get one email. (`--no-email` runs without sending.)
 
@@ -182,15 +207,21 @@ Unregister-ScheduledTask FlightMonitor_AMS_GRU -Confirm:$false   # remove early
 python flight_monitor.py [options]
   --origin IATA          origin airport                       (default AMS)
   --destination IATA     destination airport                  (default GRU)
-  --airline CODES        carrier code(s), e.g. KL or KL,AF; ANY=all (default KL)
-  --max-stops N|any      0 = direct only, 1, 2, or any        (default 0)
-  --start YYYY-MM-DD     first outbound date                  (default 2026-12-01)
-  --end   YYYY-MM-DD     last outbound date                   (default 2027-01-28)
+  --airline CODES        carrier code(s), e.g. KL or KL,AF; ANY=all (default ANY)
+  --max-stops N|any      0 = direct only, 1, 2, or any        (default 1)
+  --start YYYY-MM-DD     first outbound date (past ones skipped) (default 2027-01-01)
+  --end   YYYY-MM-DD     last outbound date                   (default 2027-10-31)
   --stay-days N          nights at destination                (default 15)
   --step-days N          gap between dates                    (default 1)
   --currencies LIST      e.g. EUR,BRL                         (default EUR,BRL)
   --engine NAME          price engine, see Price engines      (default auto)
   --list-engines         show the engines and exit
+  --adults N             adults                               (default 1)
+  --children AGES        child ages 2-11, e.g. 6,9            (default none)
+  --infants-in-seat N    infants under 2 with a seat          (default 0)
+  --infants-on-lap N     infants under 2 on a lap             (default 0)
+  --cabin CLASS          economy | premium-economy | business | first
+  --target-eur N         [TARGET] flag at/below this total; 0 = off (default 0)
   --email ADDR           report recipient       (default REPORT_EMAIL, else the sending account)
   --email-when WHEN      always | low (LOW, new lows, problems) | never   (default always)
   --low-eur N            fixed-mode LOW cutoff                (default 1000)
@@ -217,8 +248,12 @@ quota, consent wall). A run with no offers still emails a `[WARN]` report
 Next to the scripts in a checkout; in `%APPDATA%\flight-monitor\data` for the
 installed app (`FLIGHT_MONITOR_HOME` overrides both).
 
-- `price_history.csv` — every offer, every run.
-- `run_summary.csv` — one row per run (feeds the median baseline).
+- `price_history.csv` — every offer, every run (airline, stops, stopover
+  airports and party included).
+- `run_summary.csv` — one row per run (feeds the median baseline; also the
+  target and whether it was hit).
+- Older files gain the new columns automatically on the next run (old rows
+  keep them blank).
 - `best_prices.json` — all-time low per currency.
 - `settings.json` — defaults, schedule and email policy saved by the GUI.
 - `state.json` — when the app last ran automatically.

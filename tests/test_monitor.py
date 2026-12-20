@@ -161,7 +161,7 @@ def test_run_records_classifies_and_reports(data_dir, fake_sweep, sent):
     ((to, subject, body),) = sent
     assert to == "me@x.y" and subject == "[LOW] AMS-GRU EUR 995 (out 2026-12-02)"
     assert "Engine: Google Flights - price calendar." in body
-    assert "Cheapest BRL: R$ 5619" in body and "(dep 10:55, KL, direct)" in body
+    assert "Cheapest BRL: R$ 5619" in body and "(KL, direct, dep 10:55)" in body
 
 
 def test_run_without_record_writes_nothing(data_dir, fake_sweep, sent):

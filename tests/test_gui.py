@@ -45,7 +45,9 @@ def test_key_field_follows_engine(window, monkeypatch):
     assert not window._key_edit.isEnabled()
     window._engine_combo.setCurrentIndex(window._engine_combo.findData("serpapi"))
     assert window._key_edit.isEnabled() and window._key_edit.text() == "secret"
-    assert "118 request" in window._engine_about.text()
+    search = window._build_search()
+    expected = len(search.departures()) * len(search.currencies)
+    assert f"{expected} request" in window._engine_about.text()
 
 
 def test_typed_key_survives_date_changes(window):

@@ -93,7 +93,7 @@ from desktop import (
     app_icon,
     render_icon,
 )
-from engines import AUTO, AUTO_ORDER, ENGINES, Offer, Search
+from engines import AUTO, AUTO_ORDER, CABINS, ENGINES, Offer, Search
 
 AIRLINES = [
     ("", "Any airline"),
@@ -114,7 +114,7 @@ AIRLINES = [
 ]
 STOPS = [("Direct only", "0"), ("Up to 1 stop", "1"), ("Up to 2 stops", "2"), ("Any", "any")]
 CURRENCIES = ["EUR", "BRL"]
-COLUMNS = ["Outbound", "Return", "Currency", "Price", "Airline", "Stops", "Departs"]
+COLUMNS = ["Outbound", "Return", "Currency", "Price", "Airline", "Stops", "Via", "Departs"]
 EMAIL_WHEN = [
     ("Every run", "always"),
     ("Only LOW prices, new lows and problems", "low"),
@@ -151,11 +151,7 @@ def _summary(r: fm.RunResult) -> str:
     if not r.best:
         return r.failure or f"No offers found ({r.errors} errors). See the log."
     head = r.best.get("EUR") or next(iter(r.best.values()))
-    stops = (
-        None if head.stops is None else ("direct" if head.stops == 0 else f"{head.stops} stop(s)")
-    )
-    dep = None if head.out_dep_time == "--:--" else head.out_dep_time
-    details = ", ".join(x for x in (head.airline, stops, dep) if x)
+    details = fm.offer_details(head)
     others = "  ".join(fm.money(o.currency, o.price) for o in r.best.values() if o is not head)
     text = (
         f"{fm.money(head.currency, head.price)} out {head.depart}, back {head.ret}"
@@ -164,6 +160,8 @@ def _summary(r: fm.RunResult) -> str:
     )
     if r.light:
         text = f"{r.light} · {text}"
+    if r.target_hit:
+        text = f"TARGET · {text}"
     if r.new_low:
         text += "   NEW ALL-TIME LOW"
     if r.failure:
@@ -404,6 +402,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
         layout.addWidget(self._build_route_group())
         layout.addWidget(self._build_dates_group())
+        layout.addWidget(self._build_party_group())
         layout.addWidget(self._build_engine_group())
         layout.addWidget(self._build_report_group())
         layout.addWidget(self._build_schedule_group())
@@ -516,6 +515,41 @@ class MainWindow(QMainWindow):
         row.addStretch()
         return box
 
+    def _build_party_group(self) -> QGroupBox:
+        box = QGroupBox("Passengers")
+        row = QHBoxLayout(box)
+
+        self._adults_spin = self._spin(1, 9, "")
+        self._children_edit = QLineEdit()
+        self._children_edit.setPlaceholderText("ages, e.g. 6,9")
+        self._children_edit.setMaximumWidth(110)
+        self._children_edit.setToolTip("Children aged 2-11, one age each, comma-separated.")
+        self._infants_seat_spin = self._spin(0, 4, "")
+        self._infants_seat_spin.setToolTip("Under 2, with their own seat.")
+        self._infants_lap_spin = self._spin(0, 4, "")
+        self._infants_lap_spin.setToolTip("Under 2, on an adult's lap (one per adult).")
+        self._cabin_combo = QComboBox()
+        for cabin in CABINS:
+            self._cabin_combo.addItem(cabin.replace("-", " ").capitalize(), cabin)
+        self._children_edit.editingFinished.connect(self._update_engine_info)
+        for spin in (self._adults_spin, self._infants_seat_spin, self._infants_lap_spin):
+            spin.valueChanged.connect(self._update_engine_info)
+        self._cabin_combo.currentIndexChanged.connect(self._update_engine_info)
+
+        row.addWidget(QLabel("Adults:"))
+        row.addWidget(self._adults_spin)
+        row.addWidget(QLabel("Children:"))
+        row.addWidget(self._children_edit)
+        row.addWidget(QLabel("Infants in seat:"))
+        row.addWidget(self._infants_seat_spin)
+        row.addWidget(QLabel("on lap:"))
+        row.addWidget(self._infants_lap_spin)
+        row.addSpacing(12)
+        row.addWidget(QLabel("Cabin:"))
+        row.addWidget(self._cabin_combo)
+        row.addStretch()
+        return box
+
     def _build_engine_group(self) -> QGroupBox:
         box = QGroupBox("Price engine")
         grid = QGridLayout(box)
@@ -566,6 +600,12 @@ class MainWindow(QMainWindow):
         )
         self._low_spin = self._spin(0, 50000, "", prefix="€ ")
         self._high_spin = self._spin(0, 50000, "", prefix="€ ")
+        self._target_spin = self._spin(0, 50000, "", prefix="€ ")
+        self._target_spin.setSpecialValueText("off")
+        self._target_spin.setToolTip(
+            "Flag the report [TARGET] when the cheapest total for all passengers\n"
+            "is at or below this. 'off' (0) turns the flag off."
+        )
 
         row.addWidget(self._email_check)
         row.addSpacing(12)
@@ -575,6 +615,8 @@ class MainWindow(QMainWindow):
         row.addWidget(self._low_spin)
         row.addWidget(QLabel("HIGH ≥"))
         row.addWidget(self._high_spin)
+        row.addWidget(QLabel("Target ≤"))
+        row.addWidget(self._target_spin)
         return box
 
     def _build_schedule_group(self) -> QGroupBox:
@@ -722,6 +764,13 @@ class MainWindow(QMainWindow):
             check.setChecked(cur in chosen)
         self._low_spin.setValue(int(s["low_eur"]))
         self._high_spin.setValue(int(s["high_eur"]))
+        self._target_spin.setValue(int(s.get("target_eur", 0)))
+        self._adults_spin.setValue(int(s.get("adults", 1)))
+        self._children_edit.setText(",".join(map(str, fm.parse_children(s.get("children", "")))))
+        self._infants_seat_spin.setValue(int(s.get("infants_in_seat", 0)))
+        self._infants_lap_spin.setValue(int(s.get("infants_on_lap", 0)))
+        cabin = self._cabin_combo.findData(s.get("cabin", "economy"))
+        self._cabin_combo.setCurrentIndex(max(0, cabin))
 
     def _load_schedule(self, s: dict) -> None:
         self._auto_check.blockSignals(True)
@@ -756,8 +805,14 @@ class MainWindow(QMainWindow):
                 c for c, chk in self._currency_checks.items() if chk.isChecked()
             ),
             "engine": self._engine_combo.currentData(),
+            "adults": self._adults_spin.value(),
+            "children": self._children_edit.text().replace(" ", ""),
+            "infants_in_seat": self._infants_seat_spin.value(),
+            "infants_on_lap": self._infants_lap_spin.value(),
+            "cabin": self._cabin_combo.currentData(),
             "low_eur": float(self._low_spin.value()),
             "high_eur": float(self._high_spin.value()),
+            "target_eur": float(self._target_spin.value()),
         }
 
     def _build_search(self) -> Search:
@@ -829,13 +884,15 @@ class MainWindow(QMainWindow):
         except (ValueError, TypeError, KeyError) as e:
             self._notify(f"Saved settings are invalid ({e}). Fix them and Save as default.", True)
             return
-        if not any(d > dt.date.today() for d in search.departures()):
+        ahead = fm.upcoming(search)
+        if ahead is None:
             self._notify(
                 f"The saved outbound window ({search.start} .. {search.end}) is over. "
                 "Pick new dates and Save as default.",
                 True,
             )
             return
+        search = ahead
         self._saved_run = True
         self._clear_results()
         self._set_editing_enabled(False)
@@ -849,6 +906,7 @@ class MainWindow(QMainWindow):
             record=True,
             low_eur=float(s["low_eur"]),
             high_eur=float(s["high_eur"]),
+            target_eur=float(s.get("target_eur", 0)),
         )
 
     def _notify(self, message: str, warning: bool = False) -> None:
@@ -912,6 +970,11 @@ class MainWindow(QMainWindow):
         except ValueError as e:
             QMessageBox.warning(self, "Invalid settings", str(e))
             return
+        ahead = fm.upcoming(search)
+        if ahead is None:
+            QMessageBox.warning(self, "Invalid settings", "The outbound window is over.")
+            return
+        search = ahead
         engine = self._engine_key()
         api_keys = {}
         if engine in ENGINES and ENGINES[engine].key_env:
@@ -939,6 +1002,7 @@ class MainWindow(QMainWindow):
             record=self._history_check.isChecked(),
             low_eur=float(self._low_spin.value()),
             high_eur=float(self._high_spin.value()),
+            target_eur=float(self._target_spin.value()),
             api_keys=api_keys,
         )
 
@@ -975,6 +1039,7 @@ class MainWindow(QMainWindow):
             round(offer.price),
             offer.airline,
             stops,
+            offer.via,
             offer.out_dep_time,
         ]
         self._table.setSortingEnabled(False)

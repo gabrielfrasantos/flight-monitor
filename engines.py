@@ -29,8 +29,8 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Literal, cast
+from urllib.parse import urlencode, urlparse
 
 if TYPE_CHECKING:
     from primp import Client
@@ -42,6 +42,10 @@ logger = logging.getLogger("flight_monitor")
 # google.com in a browser, copy the SOCS cookie value here.
 SOCS_COOKIE = "CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg"
 CONSENT_HOST = "consent.google.com"
+RESULTS_ATTEMPTS = 4
+RETRY_BACKOFF = 3.0
+CABINS = ("economy", "premium-economy", "business", "first")
+Cabin = Literal["economy", "premium-economy", "business", "first"]
 _ABSOLUTE_URL = re.compile(r"(?:https?:)?//[^\s\"'<>]+")
 
 
@@ -71,6 +75,35 @@ class Search:
     step_days: int = 1
     currencies: tuple[str, ...] = ("EUR", "BRL")
     adults: int = 1
+    children: tuple[int, ...] = ()
+    infants_in_seat: int = 0
+    infants_on_lap: int = 0
+    cabin: str = "economy"
+
+    @property
+    def single_adult_economy(self) -> bool:
+        """One adult in economy: the only party some cached-fare engines can price."""
+        return (
+            self.adults == 1
+            and not self.children
+            and not self.infants_in_seat
+            and not self.infants_on_lap
+            and self.cabin == "economy"
+        )
+
+    @property
+    def party(self) -> str:
+        """Passengers and cabin, e.g. "2 adults, 1 child (6), economy"."""
+        parts = [f"{self.adults} adult{'s' if self.adults != 1 else ''}"]
+        if self.children:
+            ages = ",".join(map(str, self.children))
+            noun = "children" if len(self.children) > 1 else "child"
+            parts.append(f"{len(self.children)} {noun} ({ages})")
+        if self.infants_in_seat:
+            parts.append(f"{self.infants_in_seat} infant(s) in seat")
+        if self.infants_on_lap:
+            parts.append(f"{self.infants_on_lap} infant(s) on lap")
+        return ", ".join(parts) + f", {self.cabin}"
 
     def departures(self) -> list[dt.date]:
         out, d = [], self.start
@@ -110,6 +143,7 @@ class Offer:
     airline: str = ""  # carrier code(s), e.g. "KL" or "KL+AF"
     stops: int | None = None  # most stops on either leg
     out_dep_time: str = "--:--"  # outbound departure, local time
+    via: str = ""  # outbound stopover airports, e.g. "CDG" or "LIS-FOR"
 
 
 def _cheapest(offers: Iterable[Offer]) -> Offer | None:
@@ -147,6 +181,11 @@ class Engine:
     @property
     def ready(self) -> bool:
         return not self.key_env or bool(self.api_key)
+
+    @classmethod
+    def unsupported(cls, search: Search) -> str:
+        """Why this engine can't price the search (passengers, cabin), or ""."""
+        return ""
 
     @classmethod
     def requests_for(cls, search: Search) -> int:
@@ -268,7 +307,12 @@ class GoogleCalendarEngine(Engine):
         }
         filters = DateSearchFilters(
             trip_type=TripType.ROUND_TRIP,
-            passenger_info=PassengerInfo(adults=search.adults),
+            passenger_info=PassengerInfo(
+                adults=search.adults,
+                children=len(search.children),
+                infants_in_seat=search.infants_in_seat,
+                infants_on_lap=search.infants_on_lap,
+            ),
             flight_segments=[
                 FlightSegment(
                     departure_airport=[[origin, 0]],
@@ -282,7 +326,7 @@ class GoogleCalendarEngine(Engine):
                 ),
             ],
             stops=stops.get(search.max_stops, MaxStops.ANY),
-            seat_type=SeatType.ECONOMY,
+            seat_type=SeatType[search.cabin.upper().replace("-", "_")],
             airlines=[enum(Airline, a, "airline") for a in search.airlines] or None,
             from_date=first.isoformat(),
             to_date=last.isoformat(),
@@ -367,6 +411,9 @@ class GoogleCalendarEngine(Engine):
         offer.airline = _carriers(carriers)
         offer.stops = stops
         offer.out_dep_time = trip[0].legs[0].departure_datetime.strftime("%H:%M")
+        offer.via = "-".join(
+            leg.arrival_airport.name.removeprefix("_") for leg in trip[0].legs[:-1]
+        )
 
 
 class GoogleScrapeEngine(Engine):
@@ -390,46 +437,19 @@ class GoogleScrapeEngine(Engine):
         self._http = client
 
     def fetch(self, search: Search, depart: dt.date, currency: str) -> Offer | None:
-        from fast_flights import FlightQuery, Passengers, create_query
+        from fast_flights.exceptions import FlightsNotFound
         from fast_flights.fetcher import URL
         from fast_flights.parser import parse
 
         ret = search.return_of(depart)
-        airlines = list(search.airlines) or None
-        q = create_query(
-            flights=[
-                FlightQuery(
-                    date=depart.isoformat(),
-                    from_airport=search.origin,
-                    to_airport=search.destination,
-                    max_stops=search.max_stops,
-                    airlines=airlines,
-                ),
-                FlightQuery(
-                    date=ret.isoformat(),
-                    from_airport=search.destination,
-                    to_airport=search.origin,
-                    max_stops=search.max_stops,
-                    airlines=airlines,
-                ),
-            ],
-            trip="round-trip",
-            seat="economy",
-            passengers=Passengers(adults=search.adults),
-            currency=currency,
-            max_stops=search.max_stops,
-        )
-        resp = self._client().get(URL, params=q.params())
-        html = resp.text
-        if _on_consent_wall(str(resp.url), html):
-            raise EngineError("Hit Google consent wall (refresh SOCS_COOKIE in engines.py).")
-        # fast-flights' parser raises (TypeError/IndexError) when Google returns an
-        # empty result set -- i.e. no matching combo for this date pair. Treat as
-        # "no availability", not an error.
+        params = google_flights_query(search, depart, currency).params()
+        html = self._results_page(URL, params)
         try:
             results = list(parse(html))
-        except (TypeError, IndexError, AttributeError):
+        except FlightsNotFound:
             return None
+        except (TypeError, IndexError, AttributeError) as e:
+            raise RuntimeError(f"unreadable results page ({type(e).__name__})") from e
         found = []
         for f in results:
             if f.price is None or not f.flights:
@@ -447,19 +467,121 @@ class GoogleScrapeEngine(Engine):
                 price = float(f.price)
             except (TypeError, ValueError):
                 continue
-            t = first.departure.time if first.departure else None
             found.append(
                 Offer(
                     currency,
                     depart,
                     ret,
                     price,
-                    airline=f.type or "",
+                    airline=f.type if f.type != "multi" else " + ".join(dict.fromkeys(f.airlines)),
                     stops=stops,
-                    out_dep_time=f"{t[0]:02d}:{t[1]:02d}" if t else "--:--",
+                    out_dep_time=_hhmm(first.departure.time if first.departure else None),
+                    via="-".join(leg.to_airport.code for leg in f.flights[:-1]),
                 )
             )
         return _cheapest(found)
+
+    def _results_page(self, url: str, params: dict) -> str:
+        """The result page with its embedded results block (script.ds:1).
+
+        Google now and then serves the page without that block. That is not "no
+        flights", so retry with backoff and raise if it never comes, instead of
+        letting the date pass as empty.
+        """
+        from selectolax.lexbor import LexborHTMLParser
+
+        for attempt in range(1, RESULTS_ATTEMPTS + 1):
+            resp = self._client().get(url, params=params)
+            html = resp.text
+            if _on_consent_wall(str(resp.url), html):
+                raise EngineError("Hit Google consent wall (refresh SOCS_COOKIE in engines.py).")
+            if LexborHTMLParser(html).css_first(r"script.ds\:1") is not None:
+                return html
+            if attempt < RESULTS_ATTEMPTS:
+                time.sleep(attempt * RETRY_BACKOFF)
+        raise RuntimeError(f"results block missing after {RESULTS_ATTEMPTS} attempts")
+
+
+def _hhmm(t) -> str:
+    """fast-flights time tuple to HH:MM; Google drops the minutes on the hour: (7,)."""
+    parts = list(t or [])
+    return f"{parts[0]:02d}:{(parts + [0])[1]:02d}" if parts else "--:--"
+
+
+def google_flights_query(search: Search, depart: dt.date, currency: str):
+    """fast-flights query for one round trip (passengers, cabin, filters)."""
+    from fast_flights import FlightQuery, Passengers, create_query
+
+    ret = search.return_of(depart)
+    airlines = list(search.airlines) or None
+    return create_query(
+        flights=[
+            FlightQuery(
+                date=depart.isoformat(),
+                from_airport=search.origin,
+                to_airport=search.destination,
+                max_stops=search.max_stops,
+                airlines=airlines,
+            ),
+            FlightQuery(
+                date=ret.isoformat(),
+                from_airport=search.destination,
+                to_airport=search.origin,
+                max_stops=search.max_stops,
+                airlines=airlines,
+            ),
+        ],
+        trip="round-trip",
+        seat=cast(Cabin, search.cabin),
+        passengers=Passengers(
+            adults=search.adults,
+            children=len(search.children),
+            infants_in_seat=search.infants_in_seat,
+            infants_on_lap=search.infants_on_lap,
+        ),
+        language="en",
+        currency=currency,
+        max_stops=search.max_stops,
+    )
+
+
+def google_flights_url(search: Search, depart: dt.date, currency: str = "EUR") -> str:
+    """Google Flights result page for one round trip, or "" without fast-flights."""
+    try:
+        from fast_flights.fetcher import URL
+
+        return URL + "?" + urlencode(google_flights_query(search, depart, currency).params())
+    except ImportError:
+        return ""
+
+
+SKYSCANNER_CABIN = {
+    "economy": "economy",
+    "premium-economy": "premiumeconomy",
+    "business": "business",
+    "first": "first",
+}
+
+
+def skyscanner_url(search: Search, depart: dt.date, currency: str = "EUR") -> str:
+    """Skyscanner search for one round trip. Skyscanner has no public API and blocks
+    scrapers, so the monitor links to it instead of reading it. Children go by age;
+    infants count as age 1."""
+    ret = search.return_of(depart)
+    ages = [*search.children, *[1] * (search.infants_in_seat + search.infants_on_lap)]
+    query: dict[str, str | int] = {
+        "adultsv2": search.adults,
+        "cabinclass": SKYSCANNER_CABIN.get(search.cabin, "economy"),
+        "preferdirects": "true" if search.max_stops == 0 else "false",
+        "currency": currency,
+    }
+    if ages:
+        query["childrenv2"] = "|".join(map(str, ages))
+    return (
+        f"https://www.skyscanner.net/transport/flights/{search.origin.lower()}/"
+        f"{search.destination.lower()}/{depart:%y%m%d}/{ret:%y%m%d}/"
+        f"?{urlencode(query, safe='|')}"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -478,6 +600,12 @@ class TravelpayoutsEngine(Engine):
     signup_url = "https://www.travelpayouts.com/"
     pause = (0.2, 0.5)
     URL = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates"
+
+    @classmethod
+    def unsupported(cls, search: Search) -> str:
+        if search.single_adult_economy:
+            return ""
+        return "it caches one-adult economy fares only"
 
     def fetch(self, search: Search, depart: dt.date, currency: str) -> Offer | None:
         ret = search.return_of(depart)
@@ -557,6 +685,12 @@ class IgnavEngine(Engine):
         "DKK": "DK",
     }
 
+    @classmethod
+    def unsupported(cls, search: Search) -> str:
+        if search.children or search.infants_in_seat or search.infants_on_lap:
+            return "it prices adults only"
+        return ""
+
     def fetch(self, search: Search, depart: dt.date, currency: str) -> Offer | None:
         market = self.MARKETS.get(currency)
         if market is None:
@@ -568,7 +702,7 @@ class IgnavEngine(Engine):
             "departure_date": depart.isoformat(),
             "return_date": ret.isoformat(),
             "adults": search.adults,
-            "cabin_class": "economy",
+            "cabin_class": search.cabin.replace("-", "_"),
             "market": market,
         }
         if search.max_stops is not None and search.max_stops <= 2:
@@ -629,6 +763,10 @@ class SerpApiEngine(Engine):
             "return_date": ret.isoformat(),
             "currency": currency,
             "adults": search.adults,
+            "children": len(search.children),
+            "infants_in_seat": search.infants_in_seat,
+            "infants_on_lap": search.infants_on_lap,
+            "travel_class": CABINS.index(search.cabin) + 1,
             "stops": self.STOPS.get(search.max_stops, 0),
             "api_key": self.api_key,
         }
@@ -716,6 +854,13 @@ def sweep(
             break
         eng = ENGINES[key]((api_keys or {}).get(key))
         if engine == AUTO and not eng.ready:
+            continue
+        why = eng.unsupported(search)
+        if why:
+            if engine != AUTO:
+                failures.append(f"{eng.label} can't price {search.party}: {why}.")
+                result.errors += 1
+            logger.info(f"Engine: {eng.label} skipped, {why}.")
             continue
         part = replace(search, currencies=tuple(missing))
         only = f", for {'/'.join(missing)}" if len(missing) < len(search.currencies) else ""
