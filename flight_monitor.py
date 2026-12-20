@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-Flight price monitor: round trip, by default AMS <-> GRU, direct KLM only.
+Flight price monitor: round trip, by default AMS <-> GRU, any airline, up to 1 stop.
 
-Each run sweeps every outbound date in the window (default 01-12-2026 ..
-28-01-2027), each with a +STAY nights return, in EUR and BRL, keeps the
-cheapest offer that honors the route filters, classifies it with a traffic
-light (LOW / NORMAL / HIGH), and emails the result.
+Each run sweeps every outbound date in the window (default 01-01-2027 ..
+31-10-2027; dates already past are skipped), each with a +STAY nights return,
+for the chosen passengers and cabin, in EUR and BRL. It keeps the cheapest
+offer that honors the route filters (airline, stops, stopover airports,
+departure time), classifies it with a traffic light (LOW / NORMAL / HIGH),
+flags it [TARGET] at or below --target-eur, and emails the result with Google
+Flights and Skyscanner links for the cheapest dates.
 
 Prices come from a selectable engine (--engine; see engines.py or run
 --list-engines). The default "auto" runs the free engines in order, falling
@@ -50,12 +53,22 @@ import statistics
 import sys
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any
 
-from engines import AUTO, AUTO_ORDER, ENGINES, Offer, Search, sweep
+from engines import (
+    AUTO,
+    AUTO_ORDER,
+    CABINS,
+    ENGINES,
+    Offer,
+    Search,
+    google_flights_url,
+    skyscanner_url,
+    sweep,
+)
 
 __version__ = "0.1.1"  # x-release-please-version
 
@@ -64,23 +77,28 @@ FROZEN = bool(getattr(sys, "frozen", False))
 DEFAULTS: dict[str, Any] = {
     "origin": "AMS",
     "destination": "GRU",
-    "airline": "KL",
-    "max_stops": "0",
-    "start": "2026-12-01",
-    "end": "2027-01-28",
+    "airline": "ANY",
+    "max_stops": "1",
+    "start": "2027-01-01",
+    "end": "2027-10-31",
     "stay_days": 15,
     "step_days": 1,
     "currencies": "EUR,BRL",
     "engine": AUTO,
+    "adults": 1,
+    "children": "",
+    "infants_in_seat": 0,
+    "infants_on_lap": 0,
+    "cabin": "economy",
     "low_eur": 1000.0,
     "high_eur": 1250.0,
+    "target_eur": 0.0,
     "email_when": "always",
     "auto_run": FROZEN,
     "run_times": "08:00,20:00",
 }
 EMAIL_WHEN = ("always", "low", "never")
-
-ADULTS = 1
+TOP_DATES = 5
 
 MIN_HISTORY_RUNS = 6
 BAND = 0.10
@@ -146,6 +164,15 @@ def parse_currencies(text: str) -> tuple[str, ...]:
     if not out:
         raise ValueError("at least one currency is needed")
     return out
+
+
+def parse_children(text) -> tuple[int, ...]:
+    """ "6, 9" -> child ages (2-11; younger ones are infants)."""
+    ages = tuple(int(a) for a in str(text).replace(";", ",").split(",") if a.strip())
+    for age in ages:
+        if not 2 <= age <= 11:
+            raise ValueError(f"child ages are 2-11 (under 2 = infant), got {age}")
+    return ages
 
 
 def parse_run_times(text: str) -> list[dt.time]:
@@ -291,6 +318,37 @@ def parse_args(argv=None, settings: dict | None = None) -> argparse.Namespace:
         "--list-engines", action="store_true", help="Show the price engines, free first, and exit."
     )
     p.add_argument(
+        "--adults", type=int, default=s["adults"], help=f"Adults (default {s['adults']})."
+    )
+    p.add_argument(
+        "--children",
+        type=parse_children,
+        default=s["children"],
+        help="Child ages 2-11, comma-separated, e.g. 6,9 (default none).",
+    )
+    p.add_argument(
+        "--infants-in-seat",
+        type=int,
+        default=s["infants_in_seat"],
+        help=f"Infants under 2 in their own seat (default {s['infants_in_seat']}).",
+    )
+    p.add_argument(
+        "--infants-on-lap",
+        type=int,
+        default=s["infants_on_lap"],
+        help=f"Infants under 2 on a lap (default {s['infants_on_lap']}).",
+    )
+    p.add_argument(
+        "--cabin", choices=CABINS, default=s["cabin"], help=f"Cabin (default {s['cabin']})."
+    )
+    p.add_argument(
+        "--target-eur",
+        type=float,
+        default=s["target_eur"],
+        help="Flag the report [TARGET] when the cheapest total is at/below this EUR "
+        f"amount; 0 = off (default {s['target_eur']:.0f}).",
+    )
+    p.add_argument(
         "--email",
         default="",
         help="Report recipient (default REPORT_EMAIL, else the sending account).",
@@ -328,6 +386,12 @@ def build_search(
     stay_days: int,
     step_days: int,
     currencies: tuple[str, ...],
+    *,
+    adults: int = 1,
+    children: tuple[int, ...] = (),
+    infants_in_seat: int = 0,
+    infants_on_lap: int = 0,
+    cabin: str = "economy",
 ) -> Search:
     """Validated Search; raises ValueError naming the bad field."""
     origin, destination = origin.strip().upper(), destination.strip().upper()
@@ -340,6 +404,16 @@ def build_search(
         raise ValueError(f"first outbound date {start} is after the last one {end}")
     if stay_days < 1 or step_days < 1:
         raise ValueError("stay and step must be at least 1 day")
+    if adults < 1:
+        raise ValueError("at least one adult is needed")
+    if infants_in_seat < 0 or infants_on_lap < 0:
+        raise ValueError("infant counts can't be negative")
+    if infants_on_lap > adults:
+        raise ValueError("each infant on a lap needs an adult")
+    if adults + len(children) + infants_in_seat + infants_on_lap > 9:
+        raise ValueError("at most 9 passengers")
+    if cabin not in CABINS:
+        raise ValueError(f"cabin must be one of {', '.join(CABINS)}, got {cabin!r}")
     return Search(
         origin=origin,
         destination=destination,
@@ -350,7 +424,11 @@ def build_search(
         max_stops=max_stops,
         step_days=step_days,
         currencies=currencies,
-        adults=ADULTS,
+        adults=adults,
+        children=tuple(children),
+        infants_in_seat=infants_in_seat,
+        infants_on_lap=infants_on_lap,
+        cabin=cabin,
     )
 
 
@@ -366,7 +444,25 @@ def search_from_settings(s: dict) -> Search:
         int(s["stay_days"]),
         int(s["step_days"]),
         parse_currencies(s["currencies"]),
+        adults=int(s.get("adults", DEFAULTS["adults"])),
+        children=parse_children(s.get("children", DEFAULTS["children"])),
+        infants_in_seat=int(s.get("infants_in_seat", DEFAULTS["infants_in_seat"])),
+        infants_on_lap=int(s.get("infants_on_lap", DEFAULTS["infants_on_lap"])),
+        cabin=str(s.get("cabin", DEFAULTS["cabin"])),
     )
+
+
+def upcoming(search: Search, today: dt.date | None = None) -> Search | None:
+    """The search from tomorrow on (past outbound dates can't be booked), or None
+    when the whole window is over."""
+    first = (today or dt.date.today()) + dt.timedelta(days=1)
+    if search.end < first:
+        return None
+    if search.start >= first:
+        return search
+    skip = -(-(first - search.start).days // search.step_days) * search.step_days
+    start = search.start + dt.timedelta(days=skip)
+    return replace(search, start=start) if start <= search.end else None
 
 
 def setup_logging() -> None:
@@ -460,7 +556,18 @@ def classify(current_eur: float, low_eur: float, high_eur: float):
     return light, "auto-median", med
 
 
-HIST_FIELDS = ["checked_at", "currency", "depart", "return", "price", "out_dep_time"]
+HIST_FIELDS = [
+    "checked_at",
+    "currency",
+    "depart",
+    "return",
+    "price",
+    "out_dep_time",
+    "airline",
+    "stops",
+    "via",
+    "party",
+]
 RUN_FIELDS = [
     "run_time",
     "light",
@@ -472,10 +579,16 @@ RUN_FIELDS = [
     "low_brl",
     "low_brl_depart",
     "low_brl_return",
+    "low_eur_airline",
+    "low_eur_stops",
+    "low_eur_via",
+    "target_eur",
+    "target_hit",
+    "party",
 ]
 
 
-def offer_row(o: Offer, checked_at: str) -> dict:
+def offer_row(o: Offer, checked_at: str, party: str = "") -> dict:
     return {
         "checked_at": checked_at,
         "currency": o.currency,
@@ -483,11 +596,46 @@ def offer_row(o: Offer, checked_at: str) -> dict:
         "return": o.ret.isoformat(),
         "price": o.price,
         "out_dep_time": o.out_dep_time,
+        "airline": o.airline,
+        "stops": "" if o.stops is None else o.stops,
+        "via": o.via,
+        "party": party,
     }
+
+
+def migrate_csv(path: Path, fields: list[str]) -> None:
+    """Bring an existing history file to the current columns.
+
+    Columns are only ever appended, so an older file's header is a prefix of
+    `fields`: rewrite it with the new header and blank new cells. A file with any
+    other header is kept aside as <name>.old-<timestamp>.csv and a new one starts.
+    """
+    if not path.exists():
+        return
+    with path.open(newline="", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        header = next(reader, [])
+        if header == fields:
+            return
+        rows = list(reader)
+    if header != fields[: len(header)]:
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        path.rename(path.with_name(f"{path.stem}.old-{stamp}{path.suffix}"))
+        log(f"{path.name}: unknown columns, kept aside; starting a new file.")
+        return
+    pad = [""] * (len(fields) - len(header))
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(fields)
+        w.writerows(row + pad for row in rows)
+    tmp.replace(path)
+    log(f"{path.name}: added columns {', '.join(fields[len(header) :])}.")
 
 
 def append_rows(path: Path, fields: list[str], rows: list[dict]) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    migrate_csv(path, fields)
     new = not path.exists()
     with path.open("a", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields)
@@ -632,7 +780,7 @@ def wants_email(r: RunResult, when: str) -> bool:
     if when == "never":
         return False
     if when == "low":
-        return r.light == "LOW" or r.new_low or not r.best or bool(r.failure)
+        return r.light == "LOW" or r.target_hit or r.new_low or not r.best or bool(r.failure)
     return True
 
 
@@ -654,6 +802,8 @@ class RunResult:
     mode: str = ""
     median: float | None = None
     new_low: bool = False
+    target_eur: float = 0.0
+    target_hit: bool = False
     failure: str = ""
     cancelled: bool = False
 
@@ -663,16 +813,31 @@ def engine_label(key: str) -> str:
     return " + ".join(ENGINES[k].label if k in ENGINES else k for k in key.split("+"))
 
 
+def offer_details(o: Offer) -> str:
+    """ "KL + AF, 1 stop via CDG, dep 07:25" from what the engine knew."""
+    if o.stops is None:
+        stops = ""
+    elif o.stops == 0:
+        stops = "direct"
+    else:
+        stops = f"{o.stops} stop{'s' if o.stops > 1 else ''}" + (f" via {o.via}" if o.via else "")
+    dep = "" if o.out_dep_time == "--:--" else f"dep {o.out_dep_time}"
+    return ", ".join(x for x in (o.airline, stops, dep) if x)
+
+
 def format_report(r: RunResult, low_eur: float, high_eur: float) -> tuple[str, str]:
     """(subject, body) of the report email."""
     s = r.search
     head = r.best.get("EUR") or next(iter(r.best.values()))
     tag = r.light or "INFO"
+    flag = "[TARGET] " if r.target_hit else ""
     subject = (
-        f"[{tag}] {s.origin}-{s.destination} {head.currency} {head.price:.0f} (out {head.depart})"
+        f"{flag}[{tag}] {s.origin}-{s.destination} {head.currency} {head.price:.0f} "
+        f"(out {head.depart})"
     )
     lines = [
         f"{s.label}, {s.origin} <-> {s.destination}, {s.stay_days}-night stay.",
+        f"Passengers: {s.party}. Prices are round-trip totals for all of them.",
         f"Outbound window scanned: {s.start} .. {s.end} (step {s.step_days}d).",
         f"Engine: {engine_label(r.engine)}.",
         "",
@@ -686,19 +851,42 @@ def format_report(r: RunResult, low_eur: float, high_eur: float) -> tuple[str, s
             if r.mode == "auto-median"
             else f"Baseline: fixed thresholds LOW≤€{low_eur:.0f} / HIGH≥€{high_eur:.0f}"
         )
+    if r.target_eur and "EUR" in r.best:
+        gap = r.best["EUR"].price - r.target_eur
+        lines.append(
+            f"TARGET €{r.target_eur:.0f}: "
+            + ("HIT" if r.target_hit else f"not yet, €{gap:.0f} above")
+        )
+    if r.light or r.target_eur:
         lines.append("")
     for cur in s.currencies:
         o = r.best.get(cur)
         if not o:
             continue
         newlow = " *NEW ALL-TIME LOW*" if cur == "EUR" and r.new_low else ""
-        stops = "" if o.stops is None else (", direct" if o.stops == 0 else f", {o.stops} stop(s)")
-        airline = f", {o.airline}" if o.airline else ""
+        details = offer_details(o)
         lines += [
             f"Cheapest {cur}: {money(cur, o.price)}{newlow}",
-            f"   outbound {o.depart} (dep {o.out_dep_time}{airline}{stops})  /  return {o.ret}",
+            f"   outbound {o.depart}"
+            + (f" ({details})" if details else "")
+            + f"  /  return {o.ret}",
             "",
         ]
+    top_cur = head.currency
+    top = sorted((o for o in r.offers if o.currency == top_cur), key=lambda o: o.price)
+    if top:
+        lines.append(f"Cheapest dates ({top_cur}):")
+        for i, o in enumerate(top[:TOP_DATES], 1):
+            details = offer_details(o)
+            lines.append(
+                f"{i}. {o.depart} -> {o.ret}  {money(top_cur, o.price)}"
+                + (f"  {details}" if details else "")
+            )
+            google = google_flights_url(s, o.depart, top_cur)
+            if google:
+                lines.append(f"   Google Flights: {google}")
+            lines.append(f"   Skyscanner:     {skyscanner_url(s, o.depart, top_cur)}")
+        lines.append("")
     lines += [
         f"Offers scanned this run: {len(r.offers)}  |  errors: {r.errors}",
         f"Data: {HISTORY_CSV}",
@@ -716,17 +904,19 @@ def run_monitor(
     record: bool = True,
     low_eur: float = DEFAULTS["low_eur"],
     high_eur: float = DEFAULTS["high_eur"],
+    target_eur: float = 0.0,
     api_keys: dict[str, str] | None = None,
     stop: threading.Event | None = None,
     on_engine: Callable[[str], None] | None = None,
     on_offer: Callable[[Offer], None] | None = None,
 ) -> RunResult:
     """One monitor run: sweep, then record, classify and report. Shared by CLI and GUI."""
-    r = RunResult(search, engine=engine)
+    r = RunResult(search, engine=engine, target_eur=target_eur)
     route = search.label
     log(
-        f"Run start. {route}, {search.stay_days}n stay, outbound {search.start}..{search.end} "
-        f"step {search.step_days}d, currencies {list(search.currencies)}, engine {engine}."
+        f"Run start. {route}, {search.stay_days}n stay, {search.party}, "
+        f"outbound {search.start}..{search.end} step {search.step_days}d, "
+        f"currencies {list(search.currencies)}, engine {engine}."
     )
     sw = sweep(search, engine, api_keys=api_keys, stop=stop, on_engine=on_engine, on_offer=on_offer)
     r.offers, r.errors, r.engine, r.failure = sw.offers, sw.errors, sw.engine, sw.failure
@@ -753,12 +943,13 @@ def run_monitor(
         return r
 
     now = dt.datetime.now().isoformat(timespec="seconds")
-    rows = [offer_row(o, now) for o in r.offers]
+    rows = [offer_row(o, now, search.party) for o in r.offers]
     r.new_low = "EUR" in update_best(rows, save=record)
 
     eur, brl = r.best.get("EUR"), r.best.get("BRL")
     if eur:
         r.light, r.mode, r.median = classify(eur.price, low_eur, high_eur)
+        r.target_hit = bool(target_eur) and eur.price <= target_eur
 
     if record:
         append_rows(HISTORY_CSV, HIST_FIELDS, rows)
@@ -778,12 +969,22 @@ def run_monitor(
                         "low_brl": brl.price if brl else "",
                         "low_brl_depart": brl.depart.isoformat() if brl else "",
                         "low_brl_return": brl.ret.isoformat() if brl else "",
+                        "low_eur_airline": eur.airline,
+                        "low_eur_stops": "" if eur.stops is None else eur.stops,
+                        "low_eur_via": eur.via,
+                        "target_eur": target_eur or "",
+                        "target_hit": int(r.target_hit) if target_eur else "",
+                        "party": search.party,
                     }
                 ],
             )
 
     summary = "  ".join(f"{o.currency} {o.price:.0f} ({o.depart})" for o in r.best.values())
-    log(f"Cheapest: {summary}" + (f" light={r.light} [{r.mode}]" if r.light else ""))
+    log(
+        f"Cheapest: {summary}"
+        + (f" light={r.light} [{r.mode}]" if r.light else "")
+        + (" TARGET HIT" if r.target_hit else "")
+    )
     if send and wants_email(r, email_when):
         _send_quietly(recipient, *format_report(r, low_eur, high_eur))
     elif send:
@@ -821,12 +1022,23 @@ def main(argv=None) -> int:
             args.stay_days,
             args.step_days,
             args.currencies,
+            adults=args.adults,
+            children=args.children,
+            infants_in_seat=args.infants_in_seat,
+            infants_on_lap=args.infants_on_lap,
+            cabin=args.cabin,
         )
     except ValueError as e:
         log(f"Invalid parameters: {e}")
         return 1
+    ahead = upcoming(search)
+    if ahead is None:
+        log(f"The outbound window {search.start} .. {search.end} is over; nothing to check.")
+        return 1
+    if ahead.start != search.start:
+        log(f"Skipping past outbound dates: checking from {ahead.start}.")
     r = run_monitor(
-        search,
+        ahead,
         args.engine,
         recipient=args.email,
         send=not args.no_email,
@@ -834,6 +1046,7 @@ def main(argv=None) -> int:
         record=True,
         low_eur=args.low_eur,
         high_eur=args.high_eur,
+        target_eur=args.target_eur,
     )
     return 2 if r.failure else 0
 

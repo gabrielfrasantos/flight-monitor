@@ -15,6 +15,8 @@ a = Analysis(
         "fast_flights",
         "fast_flights.fetcher",
         "fast_flights.parser",
+        "fast_flights.exceptions",
+        "selectolax.lexbor",
         "primp",
         "keyring.backends.Windows",
     ],
