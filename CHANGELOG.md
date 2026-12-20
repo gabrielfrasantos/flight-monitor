@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.1.2](https://github.com/gabrielfrasantos/flight-monitor/compare/v0.1.1...v0.1.2) (2026-12-20)
+
+
+### Features
+
+* passengers, cabin, target flag, stopover airports and booking links ([8a981c6](https://github.com/gabrielfrasantos/flight-monitor/commit/8a981c6ae3ce22edcd4b8909866d7a39ec641d79))
+* passengers, cabin, target flag, stopover airports and booking links ([b05a07e](https://github.com/gabrielfrasantos/flight-monitor/commit/b05a07eee7ea36653fb57f49aa401e3ec2191aa6))
+
+
+### Bug Fixes
+
+* **google-scrape:** don't treat a page without results as "no flights" ([b05a07e](https://github.com/gabrielfrasantos/flight-monitor/commit/b05a07eee7ea36653fb57f49aa401e3ec2191aa6))
+
+
+### Build System
+
+* **deps-dev:** Bump the dev-tools group across 1 directory with 3 updates ([41c91fe](https://github.com/gabrielfrasantos/flight-monitor/commit/41c91fe08157873941b2056bfbc11b2fa1f7f409))
+* **deps-dev:** Bump the dev-tools group across 1 directory with 3 updates ([976e279](https://github.com/gabrielfrasantos/flight-monitor/commit/976e279fd5d46e43adb7342d6f18e0c2529f125f))
+* **deps:** Bump actions/setup-python from 7.0.0 to 7.1.0 ([8d53fde](https://github.com/gabrielfrasantos/flight-monitor/commit/8d53fdee46306d1a8b7820a5b2a31ef65512b16a))
+* **deps:** Bump actions/setup-python from 7.0.0 to 7.1.0 ([8b542c5](https://github.com/gabrielfrasantos/flight-monitor/commit/8b542c5330998262c1d19d35f2e1c89de372cea1))
+* **deps:** Bump actions/upload-artifact from 7.0.1 to 7.0.2 ([3d850b6](https://github.com/gabrielfrasantos/flight-monitor/commit/3d850b6440a49f5d241c3b13d0f9606b53b4fc46))
+* **deps:** Bump actions/upload-artifact from 7.0.1 to 7.0.2 ([2ac195d](https://github.com/gabrielfrasantos/flight-monitor/commit/2ac195d191b228c67ce7338ad221df7a867513ba))
+* **deps:** Bump softprops/action-gh-release from 3.0.3 to 3.0.4 ([9df339a](https://github.com/gabrielfrasantos/flight-monitor/commit/9df339a28f4b39b64185d27d862269a902c5e25f))
+* **deps:** Bump softprops/action-gh-release from 3.0.3 to 3.0.4 ([d819cfb](https://github.com/gabrielfrasantos/flight-monitor/commit/d819cfbe5953f1f7ba3032d2b7aff96efc2ae0b5))
+* **deps:** Update protobuf requirement from &gt;=6.31 to &gt;=7.36.2 ([05db8da](https://github.com/gabrielfrasantos/flight-monitor/commit/05db8da5c8bbece29308789c85b71a29ee35bcf9))
+* **deps:** Update pyside6 requirement from &gt;=6.6 to &gt;=6.12.0 ([f59188c](https://github.com/gabrielfrasantos/flight-monitor/commit/f59188cf40dc5432590cadb47700ff92d0130582))
+* **deps:** Update pyside6 requirement from &gt;=6.6 to &gt;=6.12.0 ([6cec641](https://github.com/gabrielfrasantos/flight-monitor/commit/6cec6415228798ac6f9044967d55c4fb6651d0ed))
+
 ## [0.1.1](https://github.com/gabrielfrasantos/flight-monitor/compare/v0.1.0...v0.1.1) (2026-10-22)
 
 
