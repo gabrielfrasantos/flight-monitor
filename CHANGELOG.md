@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/gabrielfrasantos/flight-monitor/compare/v0.1.2...v0.1.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* **google-calendar:** split windows wider than fli's 93-date limit ([02b88e9](https://github.com/gabrielfrasantos/flight-monitor/commit/02b88e90375ab45960b32b3ab0cde16ffb41feb4))
+* **google-calendar:** split windows wider than fli's 93-date limit ([f0fa744](https://github.com/gabrielfrasantos/flight-monitor/commit/f0fa7447e123e25e42eaac7a7d88290413b43420))
+
 ## [0.1.2](https://github.com/gabrielfrasantos/flight-monitor/compare/v0.1.1...v0.1.2) (2026-12-20)
 
 
