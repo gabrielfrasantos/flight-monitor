@@ -257,15 +257,29 @@ class GoogleCalendarEngine(Engine):
     label = "Google Flights - price calendar"
     cost = "free, no key"
     about = (
-        "Reads Google Flights' price calendar (via the fli library): the whole "
-        "window in 1-2 requests per currency, plus one detail lookup for the "
-        "cheapest date. Fastest, and the least likely to get blocked."
+        "Prices every date in the window through Google Flights (via the fli "
+        "library, in parallel, a quarter at a time), plus one detail lookup for "
+        "the cheapest date."
     )
+    CHUNK_DATES = 93
 
     @classmethod
     def requests_for(cls, search: Search) -> int:
-        chunks = -(-((search.end - search.start).days + 1) // 61)  # fli: 61 days a call
-        return (chunks + 1) * len(search.currencies)
+        return ((search.end - search.start).days + 2) * len(search.currencies)
+
+    @classmethod
+    def chunks(cls, first: dt.date, last: dt.date) -> list[tuple[dt.date, dt.date]]:
+        """Split [first, last] into ranges fli accepts in one search (93 dates)."""
+        try:
+            from fli.search.dates import MAX_DATES_PER_SEARCH as size
+        except ImportError:
+            size = cls.CHUNK_DATES
+        out, start = [], first
+        while start <= last:
+            end = min(last, start + dt.timedelta(days=size - 1))
+            out.append((start, end))
+            start = end + dt.timedelta(days=1)
+        return out
 
     def offers(self, search: Search, stop: threading.Event | None = None) -> Iterator[Offer]:
         try:
@@ -334,14 +348,25 @@ class GoogleCalendarEngine(Engine):
         )
 
         for currency in search.currencies:
-            if stop is not None and stop.is_set():
-                return
-            try:
-                prices = SearchDates().search(filters, currency=currency) or []
-            except Exception as e:
-                self.errors += 1
-                logger.info(f"  calendar {currency}: error {e}")
-                continue
+            prices: list = []
+            for lo, hi in self.chunks(first, last):
+                if stop is not None and stop.is_set():
+                    return
+                segments = [seg.model_copy() for seg in filters.flight_segments]
+                segments[0].travel_date = lo.isoformat()
+                segments[1].travel_date = search.return_of(lo).isoformat()
+                part = filters.model_copy(
+                    update={
+                        "flight_segments": segments,
+                        "from_date": lo.isoformat(),
+                        "to_date": hi.isoformat(),
+                    }
+                )
+                try:
+                    prices += SearchDates().search(part, currency=currency) or []
+                except Exception as e:
+                    self.errors += 1
+                    logger.info(f"  calendar {currency} {lo}..{hi}: error {e}")
             found = []
             for p in prices:
                 depart = p.date[0].date()

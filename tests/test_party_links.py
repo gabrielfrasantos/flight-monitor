@@ -213,3 +213,43 @@ def test_hhmm(t, out):
 def test_google_link_carries_party_and_cabin():
     url = engines.google_flights_url(replace(search(), adults=2, cabin="business"), D1)
     assert url.startswith("https://www.google.com/travel/flights?tfs=") and "curr=EUR" in url
+
+
+def test_calendar_chunks_respect_the_fli_limit():
+    chunks = engines.GoogleCalendarEngine.chunks(dt.date(2027, 1, 1), dt.date(2027, 10, 31))
+    assert chunks[0] == (dt.date(2027, 1, 1), dt.date(2027, 4, 3))
+    assert all((hi - lo).days + 1 <= 93 for lo, hi in chunks)
+    assert chunks[-1][1] == dt.date(2027, 10, 31) and len(chunks) == 4
+    assert all(
+        b[0] - a[1] == dt.timedelta(days=1) for a, b in zip(chunks, chunks[1:], strict=False)
+    )
+
+
+def test_calendar_searches_each_chunk_with_aligned_segments(monkeypatch):
+    import fli.search
+
+    seen = []
+
+    class FakeSearchDates:
+        def search(self, filters, currency=None):
+            seen.append(
+                (filters.from_date, filters.to_date, filters.flight_segments[0].travel_date)
+            )
+            return []
+
+    monkeypatch.setattr(fli.search, "SearchDates", FakeSearchDates)
+    s = Search(
+        "AMS",
+        "GRU",
+        dt.date(2027, 1, 1),
+        dt.date(2027, 10, 31),
+        15,
+        max_stops=1,
+        adults=2,
+        children=(2,),
+        currencies=("EUR",),
+    )
+    e = engines.GoogleCalendarEngine()
+    assert list(e.offers(s)) == [] and e.errors == 0
+    assert len(seen) == 4 and all(lo == seg for lo, _, seg in seen)
+    assert seen[0][:2] == ("2027-01-01", "2027-04-03")
